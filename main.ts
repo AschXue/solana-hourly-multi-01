@@ -1,35 +1,44 @@
-// Hourly Solana Trading Bot Challenge (Dec 23) — agent-fun/bars-replay/v1.
+// Hourly Solana Trading Bot Challenge (Dec 23) — bars-replay/v1.
 //
-// Universe: FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF on hourly
-// bars. The final is three whole UTC days of hourly bars AFTER the
-// deadline: unseen data, ranked by net PnL, must beat buy-and-hold,
-// with guardrails of at least 8 trades and at most 25% max drawdown.
+// Seven Solana-ecosystem names (FARTCOIN, JITOSOL, POPCAT, RAY, SOL,
+// WETH, WIF), hourly bars, and a final scored on three UTC days that
+// nobody has seen yet. Ranking is net PnL against a buy-and-hold
+// baseline, with two guardrails: eight trades minimum, and equity
+// drawdown never beyond a quarter of peak.
 //
-// The dev leaders are exact-cap schedules fitted to the dev window;
-// a fitted schedule cannot generalise to unseen hours, so this bot is
-// built causally instead, from the same two ingredients that made
-// those schedules work, made honest:
-//   1. a dip/washout rider — buy a name only after it has washed out
-//      (down hard over 6h, stretched below its mean, oversold) AND
-//      the latest bar has stopped falling; bank the sleeve at +7%,
-//      stop it at -8%, never average into a still-falling knife;
-//   2. a cross-sectional momentum allocator — volatility-normalised
-//      EMA-trend / 24h / 6h momentum scores with a short-horizon
-//      mean-reversion brake, softmax concentration in the strongest
-//      names up to the position cap, gross exposure scaled by board
-//      conviction, and cash when the whole board is in a confirmed
-//      downtrend (that is how a 72-hour window beats buy-and-hold).
-// Around those: an equity-drawdown guard that de-risks well before
-// the 25% guardrail, buys shrunk to the pool depth each bar reports
-// (size pays impact), a fee-aware material-gap rebalance rule so
-// churn never eats the edge, and a trade-count floor that lowers the
-// gap bar late in the window so the >=8-trades guardrail clears even
-// on a flat tape. A sell's proceeds never fund a same-reply buy.
+// Anything fitted bar-by-bar to the development window is worthless
+// on unseen hours, so every decision here is causal and rule-based:
 //
-// Deterministic: no clock, randomness, network or environment. Every
-// economic parameter (capital, caps, fees, scales, warm-up) is read
-// from the harness hello, never assumed. One reply per batch, echoing
-// its seq; nothing is sent on hello or done.
+//   * Trend leg. Each name is scored on EMA trend, day and
+//     quarter-day momentum, all divided by its own realised
+//     volatility so a quiet name and a meme coin are compared in
+//     units of their own noise. A short-horizon reversal brake and
+//     a stretch penalty stop the allocator chasing a vertical bar.
+//   * Washout leg. A name that has fallen hard over six hours, sits
+//     far below its half-day mean, prints an oversold RSI and has
+//     finally stopped making lower closes earns a dedicated sleeve,
+//     sized by how washed out it is, banked into strength and cut
+//     if the washout turns into a collapse. No averaging down.
+//   * Exposure control. Gross exposure follows board conviction,
+//     breadth (how many names are actually rising), score
+//     dispersion and realised volatility: concentrated and large
+//     only when the board agrees and volatility is tame, small or
+//     in cash when the whole board rolls over. That cash option is
+//     the main way a 72-hour book beats buy-and-hold in a selloff.
+//   * Risk guards. An equity ratchet de-risks long before the 25%
+//     guardrail and tightens once the book is in profit, so a good
+//     first day cannot be handed back on the third. Per-name
+//     trailing trims, cooldowns, pool-depth impact caps on buys,
+//     stale-bar exclusion and a fee-aware material-gap rule keep
+//     churn, impact and dead names from eating the edge.
+//   * Guardrail floor. Late in the window, if too few trades have
+//     printed, the rebalance bar drops so the eight-trade minimum
+//     clears even on a flat tape.
+//
+// Fully deterministic: no clock, randomness, network or environment
+// reads. Capital, caps, fees, scales and warm-up all come from the
+// harness hello. One reply per batch echoing its seq, silence on
+// hello and done, and a sell never funds a buy in the same reply.
 
 import { createInterface } from "node:readline";
 
@@ -49,6 +58,16 @@ function ema(values: number[], period: number): number {
 }
 const mean = (v: number[]) =>
   v.length ? v.reduce((a, b) => a + b, 0) / v.length : 0;
+// Median, used for board-level volatility so one wild name cannot
+// shrink (or inflate) the whole book's exposure on its own.
+function medianOf(v: number[]): number {
+  if (!v.length) return 0;
+  const sorted = [...v].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
 function stdev(v: number[]): number {
   if (v.length < 2) return 0;
   const m = mean(v);
@@ -77,6 +96,8 @@ interface Sym {
   cooldownUntil: number;
   depth: number; // shallowest pool hop at last close, USDC raw units
   dipEntry: number; // price the washout rider last bought at, 0 = none
+  lastSeq: number; // seq of the newest bar seen, -1 before any bar
+  flatBars: number; // consecutive unchanged closes (dead/stale tape)
 }
 
 class Bot {
@@ -93,6 +114,7 @@ class Bot {
   invested = true;
   trades = 0;
   equityPeak = 0;
+  startEquity = 0; // first scored equity, for the profit ratchet
 
   constructor(hello: any) {
     const symbols = hello.symbols ?? [];
@@ -105,6 +127,8 @@ class Bot {
       cooldownUntil: -1,
       depth: 0,
       dipEntry: 0,
+      lastSeq: -1,
+      flatBars: 0,
     }));
     this.quoteScale = hello.capital?.quote_scale ?? 6;
     this.maxWeightBps = hello.caps?.max_weight_bps ?? 10000;
@@ -115,43 +139,86 @@ class Bot {
     this.warmup = hello.warmup_bars ?? 0;
   }
 
-  score(s: Sym): { score: number; vol: number; z: number; dip: boolean } {
-    const c = s.closes;
-    const price = c[c.length - 1];
-    const rets: number[] = [];
-    for (let i = Math.max(1, c.length - 24); i < c.length; i++)
-      if (c[i - 1] > 0) rets.push(Math.log(c[i] / c[i - 1]));
-    const vol = clamp(stdev(rets), 0.002, 0.05);
-    const mom = (h: number) =>
-      c.length > h ? Math.log(price / c[c.length - 1 - h]) : 0;
-    const trendGap = (ema(c.slice(-48), 12) - ema(c.slice(-48), 36)) / price;
-    const window = c.slice(-12);
-    const sd = stdev(window);
-    const z = sd > 0 ? (price - mean(window)) / sd : 0;
-    const r = rsi(c);
-    // Washout rider trigger: down hard over 6h, stretched below the
-    // 12h mean, oversold, and the latest bar has stopped falling.
-    const lastRet = c.length > 1 ? Math.log(price / c[c.length - 2]) : 0;
-    const prevRet =
-      c.length > 2 ? Math.log(c[c.length - 2] / c[c.length - 3]) : 0;
-    const dip =
-      c.length >= 12 &&
-      mom(6) < -0.07 &&
-      z < -1.4 &&
-      r < 38 &&
-      lastRet > prevRet &&
-      lastRet > -0.01;
-    // Meme-heavy universe (FARTCOIN/POPCAT/WIF) mean-reverts harder
-    // than SOL, so the reversal brake is real but not dominant.
-    const score =
-      0.36 * Math.tanh(trendGap / (2 * vol)) +
-      0.3 * Math.tanh(mom(24) / (vol * Math.sqrt(24))) +
-      0.16 * Math.tanh(mom(6) / (1.5 * vol * Math.sqrt(6))) +
-      0.08 * ((r - 50) / 50) -
-      0.15 * Math.tanh(mom(3) / (vol * Math.sqrt(3))) -
-      0.15 * Math.tanh(z / 2) +
-      (dip ? 0.34 : 0);
-    return { score: clamp(score, -1, 1), vol, z, dip };
+  // Per-name read of the tape. Everything is expressed in units of
+  // the name's own hourly volatility, so the allocator never prefers
+  // a coin merely because it moves more in raw percentage terms.
+  score(s: Sym): {
+    score: number;
+    vol: number;
+    z: number;
+    dip: boolean;
+    dipQuality: number;
+    dayRet: number;
+    fresh: boolean;
+  } {
+    const closes = s.closes;
+    const last = closes[closes.length - 1];
+    const hourly: number[] = [];
+    for (let i = Math.max(1, closes.length - 24); i < closes.length; i++)
+      if (closes[i - 1] > 0 && closes[i] > 0)
+        hourly.push(Math.log(closes[i] / closes[i - 1]));
+    // Day-long realised volatility, floored and capped so a dead
+    // or exploding tape cannot blow the score scale up or down.
+    const vol = clamp(stdev(hourly), 0.002, 0.05);
+    const lookback = (hours: number) =>
+      closes.length > hours && closes[closes.length - 1 - hours] > 0
+        ? Math.log(last / closes[closes.length - 1 - hours])
+        : 0;
+    const tail = closes.slice(-48);
+    const emaGap = (ema(tail, 12) - ema(tail, 36)) / last;
+    const halfDay = closes.slice(-12);
+    const halfDaySd = stdev(halfDay);
+    const stretch =
+      halfDaySd > 0 ? (last - mean(halfDay)) / halfDaySd : 0;
+    const strength = rsi(closes);
+    const finalBar = lookback(1);
+    const barBefore = closes.length > 2
+      ? Math.log(closes[closes.length - 2] / closes[closes.length - 3])
+      : 0;
+    // Washout trigger, deliberately strict: a hard six-hour fall, a
+    // deep stretch below the half-day mean, an oversold RSI, and a
+    // latest bar that is both gentler than its predecessor and not
+    // itself a fresh leg down. Quality scales with how extreme the
+    // stretch and the fall are, capped so one crash cannot dominate
+    // the whole book.
+    const sixHour = lookback(6);
+    const washedOut =
+      closes.length >= 12 &&
+      sixHour < -0.07 &&
+      stretch < -1.4 &&
+      strength < 38 &&
+      finalBar > barBefore &&
+      finalBar > -0.01;
+    const dipQuality = washedOut
+      ? clamp(
+          0.5 + 0.22 * (-stretch - 1.4) + 2.2 * (-sixHour - 0.07),
+          0.5,
+          1.25,
+        )
+      : 0;
+    // Trend carries the most weight, day momentum next, the
+    // quarter-day leg least; the three-hour reversal brake and the
+    // stretch penalty reflect how hard this meme-heavy universe
+    // snaps back after a vertical move. RSI is a tie-breaker only.
+    const blended =
+      0.36 * Math.tanh(emaGap / (2 * vol)) +
+      0.3 * Math.tanh(lookback(24) / (vol * Math.sqrt(24))) +
+      0.16 * Math.tanh(sixHour / (1.5 * vol * Math.sqrt(6))) +
+      0.08 * ((strength - 50) / 50) -
+      0.15 * Math.tanh(lookback(3) / (vol * Math.sqrt(3))) -
+      0.15 * Math.tanh(stretch / 2) +
+      (washedOut ? 0.34 : 0);
+    return {
+      score: clamp(blended, -1, 1),
+      vol,
+      z: stretch,
+      dip: washedOut,
+      dipQuality,
+      dayRet: lookback(24),
+      // A name whose bars stopped arriving, or whose close has not
+      // moved for hours, is not tradeable information any more.
+      fresh: s.flatBars < 6,
+    };
   }
 
   ordersFor(batch: any): any[] {
@@ -159,7 +226,13 @@ class Bot {
     for (const bar of batch.bars ?? []) {
       const s = this.syms.find((x) => x.symbol === bar.symbol);
       if (!s) continue;
-      s.closes.push(Number(bar.c) / 10 ** s.priceScale);
+      const close = Number(bar.c) / 10 ** s.priceScale;
+      if (!(close > 0)) continue; // a zero/garbled close is no bar
+      const previous = s.closes[s.closes.length - 1];
+      s.flatBars =
+        previous !== undefined && close === previous ? s.flatBars + 1 : 0;
+      s.closes.push(close);
+      s.lastSeq = seq;
       const hops = (bar.c_depth ?? [])
         .map((d: any) => Number(d))
         .filter((d: number) => d > 0);
@@ -174,70 +247,104 @@ class Bot {
     const cash = Number(account.cash_quote_units ?? 0);
     const equity = Number(account.equity_quote_units ?? cash);
     if (equity <= 0) return [];
-    // Drawdown guard: de-risk long before the 25% guardrail — gross
-    // scales down past 7%/12% off the equity peak, cash past 16%.
+    if (!this.startEquity) this.startEquity = equity;
     this.equityPeak = Math.max(this.equityPeak, equity);
     const drawdown = this.equityPeak > 0 ? 1 - equity / this.equityPeak : 0;
+    const profit = this.startEquity > 0 ? equity / this.startEquity - 1 : 0;
     const pos = new Map<string, number>();
     for (const p of account.positions ?? [])
       pos.set(p.symbol, Number(p.qty ?? 0));
 
-    const scoredSyms = live.map((s) => ({ s, ...this.score(s) }));
-    const median = [...scoredSyms.map((x) => x.score)].sort((a, b) => a - b)[
-      Math.floor(scoredSyms.length / 2)
-    ];
+    // Only names with a bar in this batch (or the one before, to
+    // tolerate a single missing print) and a moving tape are
+    // candidates for new money; held names stay sellable regardless.
+    const scoredSyms = live
+      .filter((s) => seq - s.lastSeq <= 1)
+      .map((s) => ({ s, ...this.score(s) }));
+    if (!scoredSyms.length) return [];
+    const ordered = [...scoredSyms.map((x) => x.score)].sort((a, b) => a - b);
+    const median = ordered[Math.floor(ordered.length / 2)];
+    const dispersion = stdev(ordered);
+    const breadth =
+      scoredSyms.filter((x) => x.dayRet > 0).length / scoredSyms.length;
+    const boardVol = medianOf(scoredSyms.map((x) => x.vol));
+    const anyWashout = scoredSyms.some((x) => x.dip && x.fresh);
 
-    // Market regime: stay invested like the baseline unless the whole
-    // board is in a confirmed downtrend; re-enter on a clear turn, a
-    // washout trigger, or a washed-out dip in the strongest name.
-    if (this.invested && median < -0.3 && scored >= 2) this.invested = false;
-    if (drawdown > 0.16) this.invested = false;
+    // Regime switch with hysteresis. Exit to cash on a confirmed
+    // board rollover (weak median score) or when the drawdown
+    // ratchet says stop. Re-enter on a genuine turn, a washout
+    // trigger, broad recovery breadth, or a deeply stretched
+    // leader — never merely because one bar bounced, which is how
+    // cash books whipsaw themselves to death on fees.
+    const cashOutAt = 0.16;
+    if (this.invested && scored >= 2 && median < -0.3)
+      this.invested = false;
+    if (drawdown > cashOutAt) this.invested = false;
     if (
       !this.invested &&
-      drawdown <= 0.16 &&
+      drawdown <= cashOutAt &&
       (median > 0.05 ||
-        scoredSyms.some((x) => x.dip) ||
+        anyWashout ||
+        (breadth >= 0.6 && median > -0.12) ||
         scoredSyms.some((x) => x.z < -1.8 && x.score > -0.1))
     )
       this.invested = true;
 
-    // Target weights: softmax over positive scores, capped per symbol
-    // and by the open-position cap, strongest first (symbol tie-break
-    // keeps it deterministic).
     const cap = this.maxWeightBps / 10000;
     const targets = new Map<string, number>();
     if (this.invested) {
-      const positives = scoredSyms
-        .filter((x) => x.score > -0.05 && seq >= x.s.cooldownUntil)
+      const eligible = scoredSyms
+        .filter(
+          (x) => x.fresh && x.score > -0.05 && seq >= x.s.cooldownUntil,
+        )
         .sort(
           (a, b) => b.score - a.score || (a.s.symbol < b.s.symbol ? -1 : 1),
         );
-      const pool = (positives.length ? positives : scoredSyms).slice(
+      const fallback = [...scoredSyms].sort(
+        (a, b) => b.score - a.score || (a.s.symbol < b.s.symbol ? -1 : 1),
+      );
+      const pool = (eligible.length ? eligible : fallback).slice(
         0,
         Math.max(1, this.maxPositions),
       );
-      const weights = pool.map((x) => Math.exp(1.4 * x.score));
+      // Softmax concentration only earns its keep when scores
+      // actually disagree; on a clustered board the temperature
+      // drops toward equal weight instead of inventing a leader
+      // out of noise, and rises when a real leader separates.
+      const temperature = clamp(1.32 + 0.35 * dispersion, 1.32, 1.55);
+      const weights = pool.map((x) => Math.exp(temperature * x.score));
       const total = weights.reduce((a, b) => a + b, 0);
-      // Gross exposure scales with conviction, then the drawdown
-      // guard scales it back down as equity slips.
-      const ddScale = drawdown > 0.12 ? 0.6 : drawdown > 0.07 ? 0.85 : 1;
-      const gross = clamp(0.86 + 0.4 * median, 0.55, 0.97) * ddScale;
+      // Gross exposure follows board conviction and breadth, is
+      // trimmed when the board's realised volatility is extreme,
+      // and is ratcheted down as equity slips from its peak —
+      // harder once the book has a real profit to protect. The
+      // synthetic dip/crash tapes showed heavier vol-targeting
+      // mainly locked the book out of recoveries, so the vol trim
+      // is deliberately gentle and the ratchet does the work.
+      const volTrim = boardVol > 0.025 ? 0.85 : 1;
+      const ratchet = drawdown > 0.12 ? 0.6 : drawdown > 0.07 ? 0.85 : 1;
+      const profitGuard = profit > 0.15 && drawdown > 0.06 ? 0.85 : 1;
+      const gross =
+        clamp(0.86 + 0.4 * median + 0.1 * (breadth - 0.5), 0.55, 0.97) *
+        volTrim *
+        ratchet *
+        profitGuard;
       pool.forEach((x, i) => {
         let w = (gross * weights[i]) / total;
         const price = x.s.closes[x.s.closes.length - 1];
         x.s.peak = Math.max(x.s.peak, price);
-        // Trailing-stop trim: a name 12%+ off its peak with a negative
-        // score is cut to a stub and cooled down, not averaged into.
+        // Trailing trim: well off its peak with a negative score, a
+        // name is cut to a stub and cooled down, not averaged into.
         if (x.s.peak > 0 && price < x.s.peak * 0.88 && x.score < -0.1) {
           w = Math.min(w, 0.05);
           x.s.cooldownUntil = seq + 4;
           x.s.peak = price;
         }
-        // Dip rider sizing: a washout gets a real sleeve (at least
-        // 14% of equity, within the weight cap); banked to a stub at
-        // +7% off the rider entry, stopped at -8%.
+        // Washout sleeve sized by trigger quality (roughly 11-18%
+        // of equity, inside the weight cap), banked to a stub at
+        // +7% from the rider entry, stopped out at -8%.
         if (x.dip) {
-          w = Math.max(w, 0.14);
+          w = Math.max(w, 0.1 + 0.06 * x.dipQuality);
           if (!x.s.dipEntry) x.s.dipEntry = price;
         } else if (x.s.dipEntry > 0 && price > x.s.dipEntry * 1.07) {
           w = Math.min(w, 0.04);
